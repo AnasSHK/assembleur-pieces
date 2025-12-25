@@ -27,6 +27,11 @@
     .kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas; background:#f3f4f6; padding:2px 6px; border-radius:6px; border:1px solid var(--line); font-size:12px; }
     .selectedInfo { font-size:12px; color:#374151; }
     svg { display:block; }
+
+    .catalogGrid { display:grid; grid-template-columns: repeat(3, 1fr); gap:10px; }
+    .thumbBtn { border:1px solid var(--line); border-radius:12px; background:#fff; padding:8px; cursor:pointer; display:flex; align-items:center; justify-content:center; }
+    .thumbBtn:active { transform: translateY(1px); }
+    .thumbSvg { width:64px; height:64px; }
   </style>
 </head>
 <body>
@@ -49,24 +54,25 @@
     </div>
     <div class="row">
       <label>Grille (mm)</label>
-      <input id="grid" type="number" value="5" min="0" step="1"/>
+      <input id="grid" type="number" value="1" min="0" step="1"/>
     </div>
 
-    <h2>Pièces (en mm)</h2>
+    <div id="pieceEditorSection" style="display:none">
+    <h2>Éditer une pièce</h2>
 
-    <div class="pieceCard">
-      <b>Ajouter une pièce</b>
+    <div class="pieceCard" id="pieceEditorCard">
+      <b>Modifier la pièce</b>
       <div class="row">
         <label>Forme</label>
         <select id="shape">
-          <option value="triangle">Triangle (base + hauteur)</option>
+          <option value="triangle">Triangle équilatéral (côté)</option>
           <option value="square">Carré (côté)</option>
           <option value="trapezoid">Trapèze (base1 + base2 + hauteur)</option>
           <option value="rhombus">Losange (largeur + hauteur)</option>
           <option value="hexagon">Hexagone régulier (côté)</option>
-		  <option value="quartercircle">Quart de cercle (rayon)</option>
+          <option value="quartercircle">Quart de cercle (rayon)</option>
           <option value="semicircle">Demi-cercle (rayon)</option>
-		  <option value="righttriangle">Triangle rectangle (2 côtés)</option>
+          <option value="righttriangle">Triangle rectangle (2 côtés)</option>
         </select>
       </div>
       <div class="row">
@@ -81,11 +87,12 @@
       <div id="dims"></div>
 
       <div class="row">
-        <button class="primary" id="addPiece">Ajouter au catalogue</button>
-		<button id="cancelEdit">Annuler</button>
+        <button class="primary" id="addPiece">Enregistrer</button>
+        <button id="cancelEdit">Fermer</button>
       </div>
-      <div class="hint">Astuce : pour tes pièces en bois, mesure au plus simple (largeur/hauteur/rayon/côté) avec une règle.</div>
+      <div class="hint">Astuce : clique une pièce sur la feuille pour l’éditer.</div>
     </div>
+</div>
 
     <h2>Catalogue</h2>
     <div id="catalog"></div>
@@ -349,7 +356,7 @@ function applyVertexSnap(inst, toleranceMm=2){
 /** --- Etat --- **/
 const state = {
   paper: { w:210, h:297 }, // mm
-  grid: 5,
+  grid: 1,
   catalog: [],
   instances: [],
   selectedId: null
@@ -518,39 +525,41 @@ const catalogDiv = document.getElementById("catalog");
 
 function renderCatalog(){
   catalogDiv.innerHTML = "";
+  catalogDiv.className = "catalogGrid";
+
   state.catalog.forEach(p=>{
-    const card = document.createElement("div");
-    card.className = "pieceCard";
-    card.innerHTML = `
-	  <b>${p.name || p.shape}</b>
-	  <div class="hint">Forme: ${p.shape} • Couleur: ${p.color}<br/>Dims: ${JSON.stringify(p.dims)}</div>
-	  <div class="pieceActions">
-		<button data-add="${p.id}">Ajouter sur la feuille</button>
-		<button data-edit="${p.id}">Modifier</button>
-		<button data-del="${p.id}">Supprimer</button>
-	  </div>
-	`;
+    const shp = makeShapePath(p.shape, p.dims);
 
-    catalogDiv.appendChild(card);
-  });
+    // Miniature SVG (avec marge)
+    const pad = 4;
+    const vbW = shp.w + pad*2;
+    const vbH = shp.h + pad*2;
 
-  catalogDiv.querySelectorAll("button[data-add]").forEach(btn=>{
-    btn.addEventListener("click", ()=> addInstance(btn.dataset.add));
-  });
-  catalogDiv.querySelectorAll("button[data-del]").forEach(btn=>{
-    btn.addEventListener("click", ()=>{
-      state.catalog = state.catalog.filter(x=>x.id !== btn.dataset.del);
-      // supprime aussi les instances liées
-      state.instances = state.instances.filter(i=>i.pieceId !== btn.dataset.del);
-      if(state.selectedId && !state.instances.find(i=>i.id===state.selectedId)) state.selectedId=null;
-      renderCatalog(); renderInstances(); updateSelectionUI();
+    const btn = document.createElement("button");
+    btn.className = "thumbBtn";
+    btn.type = "button";
+    btn.title = p.name || p.shape;
+    btn.dataset.add = p.id;
+
+    btn.innerHTML = `
+      <svg class="thumbSvg" viewBox="0 0 ${vbW} ${vbH}" xmlns="http://www.w3.org/2000/svg">
+        <path d="${shp.d}" transform="translate(${pad} ${pad})" fill="${p.color}" stroke="#111827" stroke-width="0.6"/>
+      </svg>
+    `;
+
+    // Clic = ajouter sur la feuille
+    btn.addEventListener("click", ()=> addInstance(p.id));
+
+    // Clic droit = éditer (pratique sur PC)
+    btn.addEventListener("contextmenu", (e)=>{
+      e.preventDefault();
+      startEditPiece(p.id);
     });
-  });
-  catalogDiv.querySelectorAll("button[data-edit]").forEach(btn=>{
-	btn.addEventListener("click", ()=> startEditPiece(btn.dataset.edit));
-  });
 
+    catalogDiv.appendChild(btn);
+  });
 }
+
 
 document.getElementById("bgImport").addEventListener("click", ()=>{
   document.getElementById("bgFile").click();
@@ -599,22 +608,25 @@ function startEditPiece(pieceId){
 
   state.editingPieceId = pieceId;
 
+  // Affiche l'éditeur
+  const sec = document.getElementById("pieceEditorSection");
+  if(sec) sec.style.display = "block";
+
   // Remplit le formulaire
   document.getElementById("shape").value = p.shape;
-  renderDimsForm(); // IMPORTANT : recrée les champs de dimensions pour la forme
+  renderDimsForm(); // recrée les champs de dimensions
 
   document.getElementById("name").value = p.name || "";
   document.getElementById("color").value = p.color;
 
-  // Remplit les dimensions
   for(const [k,v] of Object.entries(p.dims || {})){
     const inp = document.getElementById(k);
     if(inp) inp.value = v;
   }
 
-  // Change le bouton principal
-  document.getElementById("addPiece").textContent = "Enregistrer la modification";
+  document.getElementById("addPiece").textContent = "Enregistrer";
 }
+
 
 
 document.getElementById("addPiece").addEventListener("click", ()=>{
@@ -637,7 +649,7 @@ document.getElementById("addPiece").addEventListener("click", ()=>{
     p.color = color;
     p.dims = dims;
 
-    // Met à jour les w/h des instances existantes (si la taille/forme change)
+    // Met à jour les w/h des instances existantes
     state.instances.forEach(inst=>{
       if(inst.pieceId === p.id){
         const shp = makeShapePath(p.shape, p.dims);
@@ -646,12 +658,10 @@ document.getElementById("addPiece").addEventListener("click", ()=>{
       }
     });
 
-    state.editingPieceId = null;
-    document.getElementById("addPiece").textContent = "Ajouter au catalogue";
+    cancelEdit();
   } else {
-    // MODE AJOUT
-    const piece = { id: uid(), shape, name: name || `${shape}`, color, dims };
-    state.catalog.push(piece);
+    alert("Sélectionne une pièce (sur la feuille ou dans le catalogue) pour la modifier.");
+    return;
   }
 
   // Nettoyage léger
@@ -660,6 +670,12 @@ document.getElementById("addPiece").addEventListener("click", ()=>{
   renderCatalog();
   renderInstances();
   updateSelectionUI();
+});
+
+// Fermer l\'éditeur
+document.getElementById("cancelEdit").addEventListener("click", (e)=>{
+  e.preventDefault();
+  cancelEdit();
 });
 
 
@@ -908,10 +924,14 @@ document.addEventListener("keydown", (e)=>{
 
 function cancelEdit(){
   state.editingPieceId = null;
-  document.getElementById("addPiece").textContent = "Ajouter au catalogue";
+
+  // Cache l'éditeur
+  const sec = document.getElementById("pieceEditorSection");
+  if(sec) sec.style.display = "none";
+
+  // Reset UI
+  document.getElementById("addPiece").textContent = "Enregistrer";
   document.getElementById("name").value = "";
-  // (optionnel) remettre la forme par défaut
-  // document.getElementById("shape").value = "triangle";
   renderDimsForm();
 }
 
