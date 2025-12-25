@@ -1,0 +1,540 @@
+﻿<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Assembleur de pièces (mm → impression 1:1)</title>
+  <style>
+    :root { --bg:#f6f7fb; --panel:#ffffff; --line:#e5e7eb; --text:#111827; }
+    body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; color:var(--text); background:var(--bg); }
+    .app { display:grid; grid-template-columns: 340px 1fr; height:100vh; }
+    .panel { background:var(--panel); border-right:1px solid var(--line); padding:14px; overflow:auto; }
+    h1 { font-size:16px; margin:0 0 10px; }
+    h2 { font-size:14px; margin:14px 0 8px; }
+    .row { display:flex; gap:8px; align-items:center; margin:6px 0; }
+    label { font-size:12px; width:120px; color:#374151; }
+    input, select, button { font-size:13px; padding:7px 9px; border:1px solid var(--line); border-radius:10px; background:#fff; }
+    input[type="color"]{ padding:0; width:42px; height:34px; }
+    button { cursor:pointer; }
+    button.primary { background:#111827; color:#fff; border-color:#111827; }
+    .hint { font-size:12px; color:#6b7280; line-height:1.35; }
+    .pieceCard { border:1px solid var(--line); border-radius:12px; padding:10px; margin:8px 0; background:#fff; }
+    .pieceCard b { font-size:13px; }
+    .pieceActions { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+    .stageWrap { padding:14px; overflow:auto; }
+    .stage { background:#fff; border:1px solid var(--line); border-radius:14px; padding:14px; width:max-content; }
+    .toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+    .kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas; background:#f3f4f6; padding:2px 6px; border-radius:6px; border:1px solid var(--line); font-size:12px; }
+    .selectedInfo { font-size:12px; color:#374151; }
+    svg { display:block; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <div class="panel">
+    <h1>Assembleur de pièces (dimensions réelles)</h1>
+    <div class="hint">
+      • Glisse une pièce sur la feuille A4.<br/>
+      • Tourne avec <span class="kbd">↺</span>/<span class="kbd">↻</span> (15°) ou avec le curseur.<br/>
+      • Export = SVG en mm → impression 1:1 (dans la boîte d’impression : <b>échelle 100%</b>, “taille réelle”).<br/>
+    </div>
+
+    <h2>Feuille</h2>
+    <div class="row">
+      <label>Format</label>
+      <select id="paper">
+        <option value="A4P">A4 portrait (210×297)</option>
+        <option value="A4L">A4 paysage (297×210)</option>
+      </select>
+    </div>
+    <div class="row">
+      <label>Grille (mm)</label>
+      <input id="grid" type="number" value="5" min="0" step="1"/>
+    </div>
+
+    <h2>Pièces (en mm)</h2>
+
+    <div class="pieceCard">
+      <b>Ajouter une pièce</b>
+      <div class="row">
+        <label>Forme</label>
+        <select id="shape">
+          <option value="triangle">Triangle (base + hauteur)</option>
+          <option value="square">Carré (côté)</option>
+          <option value="trapezoid">Trapèze (base1 + base2 + hauteur)</option>
+          <option value="rhombus">Losange (largeur + hauteur)</option>
+          <option value="hexagon">Hexagone régulier (côté)</option>
+		  <option value="quartercircle">Quart de cercle (rayon)</option>
+          <option value="semicircle">Demi-cercle (rayon)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Nom</label>
+        <input id="name" placeholder="ex: Triangle bleu" />
+      </div>
+      <div class="row">
+        <label>Couleur</label>
+        <input id="color" type="color" value="#3b82f6"/>
+      </div>
+
+      <div id="dims"></div>
+
+      <div class="row">
+        <button class="primary" id="addPiece">Ajouter au catalogue</button>
+      </div>
+      <div class="hint">Astuce : pour tes pièces en bois, mesure au plus simple (largeur/hauteur/rayon/côté) avec une règle.</div>
+    </div>
+
+    <h2>Catalogue</h2>
+    <div id="catalog"></div>
+
+    <h2>Export / Impression</h2>
+    <div class="row">
+      <button class="primary" id="exportSvg">Exporter SVG (1:1)</button>
+      <button id="clearStage">Tout effacer</button>
+    </div>
+    <div class="hint">
+      À l’impression : désactive “Ajuster à la page” / “Fit to page” et choisis <b>100%</b> / <b>Taille réelle</b>.
+    </div>
+  </div>
+
+  <div class="stageWrap">
+    <div class="toolbar">
+      <button id="rotL">↺ -15°</button>
+      <button id="rotR">↻ +15°</button>
+      <label style="width:auto">Rotation</label>
+      <input id="rotSlider" type="range" min="-180" max="180" value="0" />
+      <span class="selectedInfo" id="selInfo">Aucune pièce sélectionnée</span>
+    </div>
+
+    <div class="stage" id="stageHost"></div>
+  </div>
+</div>
+
+<script>
+/** --- Utilitaires mm → SVG --- **/
+const MM_PER_PX_AT_96DPI = 25.4 / 96; // pour l'UI seulement (pas pour l'export)
+function snap(v, step){ step = Number(step)||0; if(step<=0) return v; return Math.round(v/step)*step; }
+function uid(){ return Math.random().toString(16).slice(2) + Date.now().toString(16); }
+
+/** --- Modèles de pièces (paramétriques) --- **/
+function makeShapePath(shape, d){
+  // Retourne { pathD, bbox:{w,h}, anchor:{x,y} } en mm.
+  // anchor = point "haut-gauche" virtuel (0,0) pour placer facilement.
+  switch(shape){
+    case "square": {
+      const s = d.side;
+      return { type:"path", d:`M 0 0 H ${s} V ${s} H 0 Z`, w:s, h:s };
+    }
+    case "triangle": {
+      const b = d.base, h = d.height;
+      // triangle isocèle : base sur le bas
+      return { type:"path", d:`M 0 ${h} L ${b/2} 0 L ${b} ${h} Z`, w:b, h:h };
+    }
+    case "trapezoid": {
+      const b1=d.base1, b2=d.base2, h=d.height;
+      // b1 = grande base (bas), b2 = petite base (haut), centrée
+      const dx = (b1 - b2)/2;
+      return { type:"path", d:`M 0 ${h} H ${b1} L ${dx+b2} 0 H ${dx} Z`, w:b1, h:h };
+    }
+    case "rhombus": {
+      const w=d.width, h=d.height;
+      // losange simple (diamant)
+      return { type:"path", d:`M ${w/2} 0 L ${w} ${h/2} L ${w/2} ${h} L 0 ${h/2} Z`, w:w, h:h };
+    }
+    case "hexagon": {
+      const s=d.side;
+      // hexagone régulier (flat-top) : largeur = 2s, hauteur = sqrt(3)*s
+      const H = Math.sqrt(3)*s;
+      const x0 = 0, x1 = s/2, x2 = 3*s/2, x3 = 2*s;
+      const y0 = H/2, yTop = 0, yBot = H;
+      return { type:"path", d:`M ${x1} ${yTop} L ${x2} ${yTop} L ${x3} ${y0} L ${x2} ${yBot} L ${x1} ${yBot} L ${x0} ${y0} Z`, w:2*s, h:H };
+    }
+    case "semicircle": {
+      const r=d.radius;
+      // demi-cercle "plat en bas" (diamètre en bas)
+      const w=2*r, h=r;
+      // Arc de (0,r) à (2r,r) en passant par le haut
+      return { type:"path", d:`M 0 ${r} A ${r} ${r} 0 0 1 ${2*r} ${r} L ${2*r} ${r} L 0 ${r} Z`, w:w, h:h };
+    }
+	case "quartercircle": {
+	  const r = d.radius;
+	  // Quart de cercle : angle droit en bas-gauche, arc vers le haut puis vers la droite
+	  // BBox: r x r
+	  return {
+		type:"path",
+		d: `M 0 ${r} A ${r} ${r} 0 0 1 ${r} 0 L ${r} ${r} Z`,
+		w: r,
+		h: r
+	  };
+	}
+    default: throw new Error("Shape inconnue");
+  }
+}
+
+/** --- Etat --- **/
+const state = {
+  paper: { w:210, h:297 }, // mm
+  grid: 5,
+  catalog: [],
+  instances: [],
+  selectedId: null
+};
+
+/** --- UI Form dims --- **/
+const dimsHost = document.getElementById("dims");
+const shapeSel = document.getElementById("shape");
+
+function renderDimsForm(){
+  const s = shapeSel.value;
+  const rows = [];
+  const input = (id, label, val) => `
+    <div class="row">
+      <label>${label}</label>
+      <input id="${id}" type="number" step="0.1" min="0" value="${val}">
+    </div>`;
+  if(s==="triangle"){
+    rows.push(input("base","Base (mm)",60));
+    rows.push(input("height","Hauteur (mm)",40));
+  } else if(s==="square"){
+    rows.push(input("side","Côté (mm)",35));
+  } else if(s==="trapezoid"){
+    rows.push(input("base1","Grande base (mm)",70));
+    rows.push(input("base2","Petite base (mm)",40));
+    rows.push(input("height","Hauteur (mm)",35));
+  } else if(s==="rhombus"){
+    rows.push(input("width","Largeur (mm)",60));
+    rows.push(input("height","Hauteur (mm)",25));
+  } else if(s==="hexagon"){
+    rows.push(input("side","Côté (mm)",30));
+  } else if(s==="semicircle"){
+    rows.push(input("radius","Rayon (mm)",30));
+  } else if(s==="quartercircle"){
+    rows.push(input("radius","Rayon (mm)",30));
+  }
+  dimsHost.innerHTML = rows.join("");
+}
+shapeSel.addEventListener("change", renderDimsForm);
+renderDimsForm();
+
+/** --- Stage SVG --- **/
+const stageHost = document.getElementById("stageHost");
+let svg, gGrid, gPieces;
+
+function createStage(){
+  stageHost.innerHTML = "";
+  const {w,h} = state.paper;
+
+  svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("width", w + "mm");
+  svg.setAttribute("height", h + "mm");
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.style.touchAction = "none"; // pour drag sur tablette
+
+  // Fond
+  const rect = document.createElementNS(svg.namespaceURI, "rect");
+  rect.setAttribute("x","0"); rect.setAttribute("y","0");
+  rect.setAttribute("width", w); rect.setAttribute("height", h);
+  rect.setAttribute("fill", "#ffffff");
+  svg.appendChild(rect);
+
+  gGrid = document.createElementNS(svg.namespaceURI, "g");
+  gPieces = document.createElementNS(svg.namespaceURI, "g");
+  svg.appendChild(gGrid);
+  svg.appendChild(gPieces);
+
+  stageHost.appendChild(svg);
+
+  renderGrid();
+  renderInstances();
+}
+function renderGrid(){
+  gGrid.innerHTML = "";
+  const step = Number(state.grid)||0;
+  if(step <= 0) return;
+  const {w,h} = state.paper;
+
+  for(let x=0;x<=w;x+=step){
+    const line = document.createElementNS(svg.namespaceURI,"line");
+    line.setAttribute("x1",x); line.setAttribute("y1",0);
+    line.setAttribute("x2",x); line.setAttribute("y2",h);
+    line.setAttribute("stroke","#eef2f7"); line.setAttribute("stroke-width","0.2");
+    gGrid.appendChild(line);
+  }
+  for(let y=0;y<=h;y+=step){
+    const line = document.createElementNS(svg.namespaceURI,"line");
+    line.setAttribute("x1",0); line.setAttribute("y1",y);
+    line.setAttribute("x2",w); line.setAttribute("y2",y);
+    line.setAttribute("stroke","#eef2f7"); line.setAttribute("stroke-width","0.2");
+    gGrid.appendChild(line);
+  }
+}
+
+/** --- Catalogue --- **/
+const catalogDiv = document.getElementById("catalog");
+
+function renderCatalog(){
+  catalogDiv.innerHTML = "";
+  state.catalog.forEach(p=>{
+    const card = document.createElement("div");
+    card.className = "pieceCard";
+    card.innerHTML = `
+      <b>${p.name || p.shape}</b>
+      <div class="hint">Forme: ${p.shape} • Couleur: ${p.color}<br/>Dims: ${JSON.stringify(p.dims)}</div>
+      <div class="pieceActions">
+        <button data-add="${p.id}">Ajouter sur la feuille</button>
+        <button data-del="${p.id}">Supprimer</button>
+      </div>
+    `;
+    catalogDiv.appendChild(card);
+  });
+
+  catalogDiv.querySelectorAll("button[data-add]").forEach(btn=>{
+    btn.addEventListener("click", ()=> addInstance(btn.dataset.add));
+  });
+  catalogDiv.querySelectorAll("button[data-del]").forEach(btn=>{
+    btn.addEventListener("click", ()=>{
+      state.catalog = state.catalog.filter(x=>x.id !== btn.dataset.del);
+      // supprime aussi les instances liées
+      state.instances = state.instances.filter(i=>i.pieceId !== btn.dataset.del);
+      if(state.selectedId && !state.instances.find(i=>i.id===state.selectedId)) state.selectedId=null;
+      renderCatalog(); renderInstances(); updateSelectionUI();
+    });
+  });
+}
+
+document.getElementById("addPiece").addEventListener("click", ()=>{
+  const shape = shapeSel.value;
+  const name = document.getElementById("name").value.trim();
+  const color = document.getElementById("color").value;
+
+  // récup dims
+  const dims = {};
+  dimsHost.querySelectorAll("input").forEach(inp=>{
+    dims[inp.id] = Number(inp.value);
+  });
+
+  const piece = { id: uid(), shape, name: name || `${shape}`, color, dims };
+  state.catalog.push(piece);
+  renderCatalog();
+});
+
+/** --- Instances sur la feuille --- **/
+function addInstance(pieceId){
+  const p = state.catalog.find(x=>x.id===pieceId);
+  if(!p) return;
+  const shp = makeShapePath(p.shape, p.dims);
+  const inst = {
+    id: uid(),
+    pieceId,
+    x: 20,
+    y: 20,
+    rot: 0,
+    w: shp.w,
+    h: shp.h
+  };
+  state.instances.push(inst);
+  state.selectedId = inst.id;
+  renderInstances();
+  updateSelectionUI();
+}
+
+function renderInstances(){
+  gPieces.innerHTML = "";
+  state.instances.forEach(inst=>{
+    const p = state.catalog.find(x=>x.id===inst.pieceId);
+    if(!p) return;
+    const shp = makeShapePath(p.shape, p.dims);
+
+    const g = document.createElementNS(svg.namespaceURI, "g");
+    g.setAttribute("data-id", inst.id);
+    // transform : translate(x,y) rotate(angle, cx, cy)
+    // On centre la rotation au milieu de la bbox
+    const cx = shp.w/2, cy = shp.h/2;
+    g.setAttribute("transform", `translate(${inst.x} ${inst.y}) rotate(${inst.rot} ${cx} ${cy})`);
+
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", shp.d);
+    path.setAttribute("fill", p.color);
+    path.setAttribute("stroke", "#111827");
+    path.setAttribute("stroke-width", inst.id===state.selectedId ? "0.9" : "0.4");
+
+    g.appendChild(path);
+    gPieces.appendChild(g);
+
+    // sélection au clic
+    g.addEventListener("pointerdown", (e)=>{
+      e.preventDefault();
+      selectInstance(inst.id);
+      startDrag(e, inst.id);
+    });
+  });
+}
+
+function selectInstance(id){
+  state.selectedId = id;
+  renderInstances();
+  updateSelectionUI();
+}
+
+function updateSelectionUI(){
+  const sel = state.instances.find(i=>i.id===state.selectedId);
+  const info = document.getElementById("selInfo");
+  const slider = document.getElementById("rotSlider");
+  if(!sel){
+    info.textContent = "Aucune pièce sélectionnée";
+    slider.value = 0;
+  } else {
+    const p = state.catalog.find(x=>x.id===sel.pieceId);
+    info.textContent = `Sélection: ${p?.name || p?.shape} • rotation ${sel.rot}°`;
+    slider.value = sel.rot;
+  }
+}
+
+/** --- Drag (en mm) --- **/
+let drag = null;
+function svgPointFromEvent(evt){
+  const pt = svg.createSVGPoint();
+  pt.x = evt.clientX; pt.y = evt.clientY;
+  const ctm = svg.getScreenCTM().inverse();
+  return pt.matrixTransform(ctm); // en unités viewBox => mm
+}
+function startDrag(e, id){
+  const sel = state.instances.find(i=>i.id===id);
+  if(!sel) return;
+  const p = svgPointFromEvent(e);
+  drag = { id, ox: p.x - sel.x, oy: p.y - sel.y };
+  svg.setPointerCapture(e.pointerId);
+}
+svg?.addEventListener?.("pointermove", ()=>{});
+document.addEventListener("pointermove", (e)=>{
+  if(!drag) return;
+  const sel = state.instances.find(i=>i.id===drag.id);
+  if(!sel) return;
+  const p = svgPointFromEvent(e);
+  let nx = p.x - drag.ox;
+  let ny = p.y - drag.oy;
+  nx = snap(nx, state.grid);
+  ny = snap(ny, state.grid);
+  sel.x = nx; sel.y = ny;
+  renderInstances();
+  updateSelectionUI();
+});
+document.addEventListener("pointerup", ()=>{ drag=null; });
+
+/** --- Rotation --- **/
+function rotateSelected(delta){
+  const sel = state.instances.find(i=>i.id===state.selectedId);
+  if(!sel) return;
+  sel.rot = (sel.rot + delta);
+  // normalise -180..180
+  if(sel.rot>180) sel.rot -= 360;
+  if(sel.rot<-180) sel.rot += 360;
+  renderInstances(); updateSelectionUI();
+}
+document.getElementById("rotL").addEventListener("click", ()=> rotateSelected(-15));
+document.getElementById("rotR").addEventListener("click", ()=> rotateSelected(+15));
+document.getElementById("rotSlider").addEventListener("input", (e)=>{
+  const sel = state.instances.find(i=>i.id===state.selectedId);
+  if(!sel) return;
+  sel.rot = Number(e.target.value);
+  renderInstances(); updateSelectionUI();
+});
+
+// Suppr clavier
+document.addEventListener("keydown", (e)=>{
+  if(e.key === "Delete" || e.key === "Backspace"){
+    const id = state.selectedId;
+    if(!id) return;
+    state.instances = state.instances.filter(i=>i.id!==id);
+    state.selectedId = null;
+    renderInstances(); updateSelectionUI();
+  }
+});
+
+/** --- Papier/grille --- **/
+document.getElementById("paper").addEventListener("change", (e)=>{
+  state.paper = (e.target.value==="A4L") ? {w:297,h:210} : {w:210,h:297};
+  createStage();
+});
+document.getElementById("grid").addEventListener("input", (e)=>{
+  state.grid = Number(e.target.value)||0;
+  renderGrid();
+});
+
+/** --- Export SVG 1:1 --- **/
+document.getElementById("exportSvg").addEventListener("click", ()=>{
+  // Clone du SVG sans handlers
+  const clone = svg.cloneNode(true);
+
+  // Ajoute un petit texte "100% / taille réelle" (optionnel)
+  // (tu peux commenter ce bloc si tu veux zéro texte)
+  const note = document.createElementNS(clone.namespaceURI,"text");
+  note.setAttribute("x","6"); note.setAttribute("y","10");
+  note.setAttribute("font-size","4");
+  note.setAttribute("fill","#6b7280");
+  note.textContent = "Imprimer à 100% / taille réelle";
+  clone.appendChild(note);
+
+  const xml = new XMLSerializer().serializeToString(clone);
+  const blob = new Blob([xml], {type:"image/svg+xml;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+
+  // Ouvre une page d'impression avec l'SVG à taille réelle
+  const w = window.open("", "_blank");
+  w.document.write(`
+    <!doctype html><html><head><meta charset="utf-8">
+    <title>Impression 1:1</title>
+    <style>
+      @page { margin: 0; }
+      body { margin:0; }
+      .wrap { display:flex; justify-content:center; align-items:flex-start; }
+      /* IMPORTANT: ne pas mettre de zoom CSS */
+    </style>
+    </head><body>
+      <div class="wrap">
+        ${xml}
+      </div>
+      <script>
+        // petit délai pour que le rendu soit prêt
+        setTimeout(()=>{ window.print(); }, 300);
+      <\/script>
+    </body></html>
+  `);
+  w.document.close();
+
+  // téléchargement du SVG aussi
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "assemblage_1_1.svg";
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+document.getElementById("clearStage").addEventListener("click", ()=>{
+  state.instances = [];
+  state.selectedId = null;
+  renderInstances(); updateSelectionUI();
+});
+
+/** --- Démarrage --- **/
+createStage();
+renderCatalog();
+updateSelectionUI();
+
+// Pré-remplissage “proche” de ta photo (à ajuster en mm)
+state.catalog = [
+  { id: uid(), shape:"triangle", name:"Triangle bleu", color:"#2563eb", dims:{ base:60, height:40 } },
+  { id: uid(), shape:"triangle", name:"Petit triangle orange", color:"#f97316", dims:{ base:35, height:30 } },
+  { id: uid(), shape:"rhombus", name:"Losange vert", color:"#22c55e", dims:{ width:70, height:25 } },
+  { id: uid(), shape:"rhombus", name:"Losange turquoise", color:"#14b8a6", dims:{ width:60, height:35 } },
+  { id: uid(), shape:"trapezoid", name:"Trapèze jaune", color:"#eab308", dims:{ base1:80, base2:50, height:35 } },
+  { id: uid(), shape:"hexagon", name:"Hexagone rouge", color:"#ef4444", dims:{ side:25 } },
+  { id: uid(), shape:"square", name:"Carré violet", color:"#8b5cf6", dims:{ side:35 } },
+  { id: uid(), shape:"semicircle", name:"Demi-cercle rose", color:"#fb7185", dims:{ radius:30 } },
+];
+renderCatalog();
+
+</script>
+</body>
+</html>
