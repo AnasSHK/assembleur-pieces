@@ -89,6 +89,45 @@
 
     <h2>Catalogue</h2>
     <div id="catalog"></div>
+	
+	<h2>Modèle (photo en fond)</h2>
+	<div class="row">
+	  <button id="bgImport">Importer une photo</button>
+	  <button id="bgClear">Retirer</button>
+	</div>
+	<div class="row">
+	  <label>Opacité</label>
+	  <input id="bgOpacity" type="range" min="0" max="1" step="0.05" value="0.35">
+	</div>
+	<div class="row">
+	  <label>Échelle</label>
+	  <input id="bgScale" type="range" min="0.2" max="3" step="0.05" value="1">
+	</div>
+	<div class="row">
+	  <label>Position X (mm)</label>
+	  <input id="bgX" type="number" step="1" value="0">
+	</div>
+	<div class="row">
+	  <label>Position Y (mm)</label>
+	  <input id="bgY" type="number" step="1" value="0">
+	</div>
+	<div class="row">
+	  <label>Verrouiller</label>
+	  <input id="bgLock" type="checkbox" checked>
+	</div>
+	<input id="bgFile" type="file" accept="image/*" style="display:none" />
+
+	<h2>Sauvegarde</h2>
+	<div class="row">
+	  <button class="primary" id="saveDesign">Enregistrer (fichier)</button>
+	  <button id="loadDesign">Charger (fichier)</button>
+	  <button id="saveLocal">Sauver sur cet appareil</button>
+	</div>
+	<div class="row">
+	  <button id="loadLocal">Charger depuis cet appareil</button>
+	  <button id="clearLocal">Effacer sauvegarde locale</button>
+	</div>
+	<input id="designFile" type="file" accept="application/json" style="display:none" />
 
     <h2>Export / Impression</h2>
     <div class="row">
@@ -105,7 +144,7 @@
       <button id="rotL">↺ -15°</button>
       <button id="rotR">↻ +15°</button>
       <label style="width:auto">Rotation</label>
-      <input id="rotSlider" type="range" min="-180" max="180" value="0" />
+      <input id="rotSlider" type="range" min="-180" max="180" step="1" value="0" />
       <span class="selectedInfo" id="selInfo">Aucune pièce sélectionnée</span>
     </div>
 
@@ -129,10 +168,17 @@ function makeShapePath(shape, d){
       return { type:"path", d:`M 0 0 H ${s} V ${s} H 0 Z`, w:s, h:s };
     }
     case "triangle": {
-      const b = d.base, h = d.height;
-      // triangle isocèle : base sur le bas
-      return { type:"path", d:`M 0 ${h} L ${b/2} 0 L ${b} ${h} Z`, w:b, h:h };
+      const s = d.side;
+      const h = Math.sqrt(3) / 2 * s;
+    
+      return {
+        type: "path",
+        d: `M 0 ${h} L ${s/2} 0 L ${s} ${h} Z`,
+        w: s,
+        h: h
+      };
     }
+
     case "trapezoid": {
       const b1=d.base1, b2=d.base2, h=d.height;
       // b1 = grande base (bas), b2 = petite base (haut), centrée
@@ -196,9 +242,14 @@ function localSnapPoints(piece, shapeInfo){
       return [{x:0,y:0},{x:w,y:0},{x:w,y:h},{x:0,y:h}];
 
     case "triangle": {
-      // isocèle : (0,h), (w/2,0), (w,h)
-      return [{x:0,y:h},{x:w/2,y:0},{x:w,y:h}];
-    }
+	  // triangle équilatéral
+	  return [
+		{ x: 0,     y: h },
+		{ x: w/2,   y: 0 },
+		{ x: w,     y: h }
+	  ];
+	}
+
 
     case "righttriangle": {
       // angle droit bas-gauche : (0,b), (0,0), (a,b)
@@ -304,6 +355,7 @@ const state = {
   selectedId: null
 };
 state.editingPieceId = null;
+state.background = null;
 
 /** --- UI Form dims --- **/
 const dimsHost = document.getElementById("dims");
@@ -318,8 +370,7 @@ function renderDimsForm(){
       <input id="${id}" type="number" step="0.1" min="0" value="${val}">
     </div>`;
   if(s==="triangle"){
-    rows.push(input("base","Base (mm)",60));
-    rows.push(input("height","Hauteur (mm)",40));
+    rows.push(input("side","Côté (mm)",30));
   } else if(s==="square"){
     rows.push(input("side","Côté (mm)",35));
   } else if(s==="trapezoid"){
@@ -347,7 +398,7 @@ renderDimsForm();
 
 /** --- Stage SVG --- **/
 const stageHost = document.getElementById("stageHost");
-let svg, gGrid, gPieces;
+let svg, gGrid, gPieces, gBg;
 
 function createStage(){
   stageHost.innerHTML = "";
@@ -373,17 +424,23 @@ function createStage(){
     renderInstances();
     updateSelectionUI();
   });
-
   
   gGrid = document.createElementNS(svg.namespaceURI, "g");
   gPieces = document.createElementNS(svg.namespaceURI, "g");
+  gBg = document.createElementNS(svg.namespaceURI, "g");
+
+  // IMPORTANT : ordre d'affichage : fond blanc -> image -> grille -> pièces
+  svg.appendChild(gBg);
   svg.appendChild(gGrid);
   svg.appendChild(gPieces);
+
 
   stageHost.appendChild(svg);
 
   renderGrid();
+  renderBackground();
   renderInstances();
+  
 }
 function renderGrid(){
   gGrid.innerHTML = "";
@@ -406,6 +463,55 @@ function renderGrid(){
     gGrid.appendChild(line);
   }
 }
+function renderBackground(){
+  if(!gBg) return;
+  gBg.innerHTML = "";
+  if(!state.background?.dataUrl) return;
+
+  const img = document.createElementNS(svg.namespaceURI, "image");
+  img.setAttribute("href", state.background.dataUrl);
+  img.setAttribute("x", state.background.x || 0);
+  img.setAttribute("y", state.background.y || 0);
+
+  // Taille en mm: on affiche en "scale" sur la largeur papier (simple)
+  // On met width=paper.w * scale et height auto via preserveAspectRatio
+  img.setAttribute("width", state.paper.w * (state.background.scale || 1));
+  img.setAttribute("opacity", state.background.opacity ?? 0.35);
+  img.setAttribute("preserveAspectRatio", "xMinYMin meet");
+
+  gBg.appendChild(img);
+
+  // Si déverrouillé: on peut drag l'image
+  if(!state.background.locked){
+    img.style.cursor = "move";
+    img.addEventListener("pointerdown", (e)=>{
+      e.preventDefault();
+      e.stopPropagation();
+      const p = svgPointFromEvent(e);
+      const startX = state.background.x || 0;
+      const startY = state.background.y || 0;
+      const ox = p.x - startX;
+      const oy = p.y - startY;
+
+      const move = (ev)=>{
+        const pp = svgPointFromEvent(ev);
+        state.background.x = pp.x - ox;
+        state.background.y = pp.y - oy;
+        document.getElementById("bgX").value = Math.round(state.background.x);
+        document.getElementById("bgY").value = Math.round(state.background.y);
+        renderBackground();
+      };
+      const up = ()=>{
+        document.removeEventListener("pointermove", move);
+        document.removeEventListener("pointerup", up);
+      };
+      document.addEventListener("pointermove", move);
+      document.addEventListener("pointerup", up);
+    });
+  }
+}
+
+
 
 /** --- Catalogue --- **/
 const catalogDiv = document.getElementById("catalog");
@@ -445,6 +551,47 @@ function renderCatalog(){
   });
 
 }
+
+document.getElementById("bgImport").addEventListener("click", ()=>{
+  document.getElementById("bgFile").click();
+});
+
+document.getElementById("bgFile").addEventListener("change", async (e)=>{
+  const file = e.target.files?.[0];
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    state.background = {
+      dataUrl: reader.result,
+      opacity: Number(document.getElementById("bgOpacity").value),
+      scale: Number(document.getElementById("bgScale").value),
+      x: Number(document.getElementById("bgX").value),
+      y: Number(document.getElementById("bgY").value),
+      locked: document.getElementById("bgLock").checked
+    };
+    renderBackground();
+  };
+  reader.readAsDataURL(file);
+  e.target.value = "";
+});
+
+document.getElementById("bgClear").addEventListener("click", ()=>{
+  state.background = null;
+  renderBackground();
+});
+
+["bgOpacity","bgScale","bgX","bgY","bgLock"].forEach(id=>{
+  document.getElementById(id).addEventListener("input", ()=>{
+    if(!state.background) state.background = { dataUrl:null };
+    state.background.opacity = Number(document.getElementById("bgOpacity").value);
+    state.background.scale = Number(document.getElementById("bgScale").value);
+    state.background.x = Number(document.getElementById("bgX").value);
+    state.background.y = Number(document.getElementById("bgY").value);
+    state.background.locked = document.getElementById("bgLock").checked;
+    renderBackground();
+  });
+});
+
 
 function startEditPiece(pieceId){
   const p = state.catalog.find(x=>x.id===pieceId);
@@ -649,9 +796,10 @@ function normalizeDeg(a){
   return a;
 }
 
-function snapAngle(a, step=15){
+function snapAngle(a, step=1){
   return Math.round(a/step)*step;
 }
+
 
 function startRotate(e, id){
   e.preventDefault();
@@ -697,9 +845,7 @@ document.addEventListener("pointermove", (e)=>{
     const aNow = angleFromCenter(pt, rotateDrag.cx, rotateDrag.cy);
     let newRot = rotateDrag.startRot + (aNow - rotateDrag.startPointerAngle);
     newRot = normalizeDeg(newRot);
-
-    // Option: tenir SHIFT = rotation par pas de 15°
-    if(e.shiftKey) newRot = snapAngle(newRot, 15);
+	newRot = snapAngle(newRot, 1);
 
     inst.rot = newRot;
     renderInstances();
@@ -834,6 +980,89 @@ document.getElementById("clearStage").addEventListener("click", ()=>{
   renderInstances(); updateSelectionUI();
 });
 
+function getDesignData(){
+  return {
+    version: 1,
+    savedAt: new Date().toISOString(),
+    paper: state.paper,
+    grid: state.grid,
+    catalog: state.catalog,
+    instances: state.instances,
+    // optionnel: background image (voir partie 2)
+    background: state.background || null
+  };
+}
+
+function setDesignData(data){
+  if(!data || !data.catalog || !data.instances) {
+    alert("Fichier invalide.");
+    return;
+  }
+  state.paper = data.paper || state.paper;
+  state.grid = (data.grid ?? state.grid);
+  state.catalog = data.catalog;
+  state.instances = data.instances;
+  state.background = data.background || null;
+
+  // met à jour UI papier/grille
+  document.getElementById("grid").value = state.grid;
+  // papier: on déduit A4P/A4L
+  const paperSel = document.getElementById("paper");
+  paperSel.value = (state.paper.w === 297) ? "A4L" : "A4P";
+
+  createStage();
+  renderCatalog();
+  renderInstances();
+  updateSelectionUI();
+  renderBackground(); // (partie 2)
+}
+
+// Enregistrer vers fichier JSON
+document.getElementById("saveDesign").addEventListener("click", ()=>{
+  const data = getDesignData();
+  const blob = new Blob([JSON.stringify(data, null, 2)], {type:"application/json"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "creation.json";
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+// Charger depuis fichier JSON
+document.getElementById("loadDesign").addEventListener("click", ()=>{
+  document.getElementById("designFile").click();
+});
+document.getElementById("designFile").addEventListener("change", async (e)=>{
+  const file = e.target.files?.[0];
+  if(!file) return;
+  const txt = await file.text();
+  try{
+    const data = JSON.parse(txt);
+    setDesignData(data);
+  } catch(err){
+    alert("Impossible de lire le fichier JSON.");
+  } finally {
+    e.target.value = "";
+  }
+});
+
+// Sauvegarde locale (sur l'appareil)
+document.getElementById("saveLocal").addEventListener("click", ()=>{
+  localStorage.setItem("patternblocks_design", JSON.stringify(getDesignData()));
+  alert("Sauvegardé sur cet appareil.");
+});
+document.getElementById("loadLocal").addEventListener("click", ()=>{
+  const txt = localStorage.getItem("patternblocks_design");
+  if(!txt) return alert("Aucune sauvegarde locale.");
+  setDesignData(JSON.parse(txt));
+});
+document.getElementById("clearLocal").addEventListener("click", ()=>{
+  localStorage.removeItem("patternblocks_design");
+  alert("Sauvegarde locale effacée.");
+});
+
+
 /** --- Démarrage --- **/
 createStage();
 renderCatalog();
@@ -841,20 +1070,20 @@ updateSelectionUI();
 
 // Pré-remplissage “proche” de ta photo (à ajuster en mm)
 state.catalog = [
-  { id: uid(), shape:"triangle",      name:"Triangle isocèle bleu",  color:"#2563eb", dims:{ base:30, height:25.98 } },
+  { id: uid(), shape:"triangle",      name:"Triangle orange",  color:"#bd6854", dims:{ side:20 } },
 
   // triangle rectangle => nécessite le nouveau shape "righttriangle" (voir plus bas)
-  { id: uid(), shape:"righttriangle", name:"Triangle rectangle orange", color:"#f97316", dims:{ a:30, b:30 } },
+  { id: uid(), shape:"righttriangle", name:"Triangle bleu", color:"#27659f", dims:{ a:22, b:22 } },
 
-  { id: uid(), shape:"rhombus",       name:"Losange vert",          color:"#22c55e", dims:{ width:56.53, height:20.19 } },
-  { id: uid(), shape:"rhombus",       name:"Losange turquoise",     color:"#14b8a6", dims:{ width:51.82, height:30.23 } },
+  { id: uid(), shape:"rhombus",       name:"Losange vert",          color:"#557d36", dims:{ width:39, height:10 } },
+  { id: uid(), shape:"rhombus",       name:"Losange turquoise",     color:"#459596", dims:{ width:37, height:22 } },
 
-  { id: uid(), shape:"trapezoid",     name:"Trapèze jaune",         color:"#eab308", dims:{ base1:60, base2:30, height:25.98 } },
+  { id: uid(), shape:"trapezoid",     name:"Trapèze jaune",         color:"#eab308", dims:{ base1:43, base2:23, height:19 } },
 
-  { id: uid(), shape:"hexagon",       name:"Hexagone rouge",        color:"#ef4444", dims:{ side:30 } },
-  { id: uid(), shape:"square",        name:"Carré violet",          color:"#8b5cf6", dims:{ side:30 } },
+  { id: uid(), shape:"hexagon",       name:"Hexagone rouge",        color:"#ef4444", dims:{ side:22 } },
+  { id: uid(), shape:"square",        name:"Carré violet",          color:"#6c4b5e", dims:{ side:22 } },
 
-  { id: uid(), shape:"quartercircle", name:"Quart de cercle",       color:"#f59e0b", dims:{ radius:30 } },
+  { id: uid(), shape:"quartercircle", name:"Quart de cercle",       color:"#e6858c", dims:{ radius:22 } },
 ];
 
 renderCatalog();
