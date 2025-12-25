@@ -66,6 +66,7 @@
           <option value="hexagon">Hexagone régulier (côté)</option>
 		  <option value="quartercircle">Quart de cercle (rayon)</option>
           <option value="semicircle">Demi-cercle (rayon)</option>
+		  <option value="righttriangle">Triangle rectangle (2 côtés)</option>
         </select>
       </div>
       <div class="row">
@@ -81,6 +82,7 @@
 
       <div class="row">
         <button class="primary" id="addPiece">Ajouter au catalogue</button>
+		<button id="cancelEdit">Annuler</button>
       </div>
       <div class="hint">Astuce : pour tes pièces en bois, mesure au plus simple (largeur/hauteur/rayon/côté) avec une règle.</div>
     </div>
@@ -168,9 +170,130 @@ function makeShapePath(shape, d){
 		h: r
 	  };
 	}
+	case "righttriangle": {
+      const a = d.a, b = d.b;
+      // triangle rectangle avec angle droit en bas-gauche
+      return { type:"path", d:`M 0 ${b} L 0 0 L ${a} ${b} Z`, w:a, h:b };
+    }
+
     default: throw new Error("Shape inconnue");
   }
 }
+
+function rotPoint(x, y, deg){
+  const a = deg * Math.PI / 180;
+  const c = Math.cos(a), s = Math.sin(a);
+  return { x: x*c - y*s, y: x*s + y*c };
+}
+
+// points "importants" (sommets) en coordonnées locales (mm)
+function localSnapPoints(piece, shapeInfo){
+  const { shape, dims } = piece;
+  const w = shapeInfo.w, h = shapeInfo.h;
+
+  switch(shape){
+    case "square":
+      return [{x:0,y:0},{x:w,y:0},{x:w,y:h},{x:0,y:h}];
+
+    case "triangle": {
+      // isocèle : (0,h), (w/2,0), (w,h)
+      return [{x:0,y:h},{x:w/2,y:0},{x:w,y:h}];
+    }
+
+    case "righttriangle": {
+      // angle droit bas-gauche : (0,b), (0,0), (a,b)
+      return [{x:0,y:h},{x:0,y:0},{x:w,y:h}];
+    }
+
+    case "trapezoid": {
+      // d'après ton path : M 0 h, H b1, L dx+b2 0, H dx, Z
+      const b1 = dims.base1, b2 = dims.base2, hh = dims.height;
+      const dx = (b1 - b2)/2;
+      return [{x:0,y:hh},{x:b1,y:hh},{x:dx+b2,y:0},{x:dx,y:0}];
+    }
+
+    case "rhombus": {
+      // diamant : (w/2,0), (w,h/2), (w/2,h), (0,h/2)
+      return [{x:w/2,y:0},{x:w,y:h/2},{x:w/2,y:h},{x:0,y:h/2}];
+    }
+
+    case "hexagon": {
+      // hexagone régulier (flat-top) défini dans makeShapePath
+      const s = dims.side;
+      const H = Math.sqrt(3)*s;
+      return [
+        {x:s/2, y:0},
+        {x:3*s/2, y:0},
+        {x:2*s, y:H/2},
+        {x:3*s/2, y:H},
+        {x:s/2, y:H},
+        {x:0, y:H/2},
+      ];
+    }
+
+    case "quartercircle": {
+      // On snap sur les 2 extrémités + le coin droit
+      const r = dims.radius;
+      return [{x:0,y:r},{x:r,y:0},{x:r,y:r}];
+    }
+
+    case "semicircle": {
+      const r = dims.radius;
+      return [{x:0,y:r},{x:2*r,y:r}]; // les deux bouts du diamètre
+    }
+
+    default:
+      return [];
+  }
+}
+
+// transforme points locaux -> monde (mm) en tenant compte de x,y et rotation
+function worldSnapPoints(inst, piece){
+  const shapeInfo = makeShapePath(piece.shape, piece.dims);
+  const pts = localSnapPoints(piece, shapeInfo);
+  const cx = shapeInfo.w/2, cy = shapeInfo.h/2;
+
+  return pts.map(p=>{
+    // rotation autour du centre (cx,cy)
+    const pr = rotPoint(p.x - cx, p.y - cy, inst.rot);
+    return { x: inst.x + cx + pr.x, y: inst.y + cy + pr.y };
+  });
+}
+
+// applique un snap du sommet le plus proche vers un sommet d'une autre pièce
+function applyVertexSnap(inst, toleranceMm=2){
+  const piece = state.catalog.find(p=>p.id===inst.pieceId);
+  if(!piece) return;
+
+  const myPts = worldSnapPoints(inst, piece);
+
+  let best = null; // {dx,dy,dist}
+  for(const other of state.instances){
+    if(other.id === inst.id) continue;
+    const op = state.catalog.find(p=>p.id===other.pieceId);
+    if(!op) continue;
+    const otherPts = worldSnapPoints(other, op);
+
+    for(const a of myPts){
+      for(const b of otherPts){
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx,dy);
+        if(dist <= toleranceMm && (!best || dist < best.dist)){
+          best = { dx, dy, dist };
+        }
+      }
+    }
+  }
+
+  if(best){
+    inst.x += best.dx;
+    inst.y += best.dy;
+    return true;
+  }
+  return false;
+}
+
 
 /** --- Etat --- **/
 const state = {
@@ -180,6 +303,7 @@ const state = {
   instances: [],
   selectedId: null
 };
+state.editingPieceId = null;
 
 /** --- UI Form dims --- **/
 const dimsHost = document.getElementById("dims");
@@ -211,7 +335,11 @@ function renderDimsForm(){
     rows.push(input("radius","Rayon (mm)",30));
   } else if(s==="quartercircle"){
     rows.push(input("radius","Rayon (mm)",30));
+  } else if (s === "righttriangle") {
+	rows.push(input("a", "Petit côté a (mm)", 30));
+	rows.push(input("b", "Petit côté b (mm)", 30));
   }
+
   dimsHost.innerHTML = rows.join("");
 }
 shapeSel.addEventListener("change", renderDimsForm);
@@ -237,7 +365,16 @@ function createStage(){
   rect.setAttribute("width", w); rect.setAttribute("height", h);
   rect.setAttribute("fill", "#ffffff");
   svg.appendChild(rect);
+  
+  rect.addEventListener("pointerdown", (e)=>{
+  // Clique sur le fond => annule modification + désélection
+    state.selectedId = null;
+    cancelEdit();
+    renderInstances();
+    updateSelectionUI();
+  });
 
+  
   gGrid = document.createElementNS(svg.namespaceURI, "g");
   gPieces = document.createElementNS(svg.namespaceURI, "g");
   svg.appendChild(gGrid);
@@ -279,13 +416,15 @@ function renderCatalog(){
     const card = document.createElement("div");
     card.className = "pieceCard";
     card.innerHTML = `
-      <b>${p.name || p.shape}</b>
-      <div class="hint">Forme: ${p.shape} • Couleur: ${p.color}<br/>Dims: ${JSON.stringify(p.dims)}</div>
-      <div class="pieceActions">
-        <button data-add="${p.id}">Ajouter sur la feuille</button>
-        <button data-del="${p.id}">Supprimer</button>
-      </div>
-    `;
+	  <b>${p.name || p.shape}</b>
+	  <div class="hint">Forme: ${p.shape} • Couleur: ${p.color}<br/>Dims: ${JSON.stringify(p.dims)}</div>
+	  <div class="pieceActions">
+		<button data-add="${p.id}">Ajouter sur la feuille</button>
+		<button data-edit="${p.id}">Modifier</button>
+		<button data-del="${p.id}">Supprimer</button>
+	  </div>
+	`;
+
     catalogDiv.appendChild(card);
   });
 
@@ -301,23 +440,81 @@ function renderCatalog(){
       renderCatalog(); renderInstances(); updateSelectionUI();
     });
   });
+  catalogDiv.querySelectorAll("button[data-edit]").forEach(btn=>{
+	btn.addEventListener("click", ()=> startEditPiece(btn.dataset.edit));
+  });
+
 }
+
+function startEditPiece(pieceId){
+  const p = state.catalog.find(x=>x.id===pieceId);
+  if(!p) return;
+
+  state.editingPieceId = pieceId;
+
+  // Remplit le formulaire
+  document.getElementById("shape").value = p.shape;
+  renderDimsForm(); // IMPORTANT : recrée les champs de dimensions pour la forme
+
+  document.getElementById("name").value = p.name || "";
+  document.getElementById("color").value = p.color;
+
+  // Remplit les dimensions
+  for(const [k,v] of Object.entries(p.dims || {})){
+    const inp = document.getElementById(k);
+    if(inp) inp.value = v;
+  }
+
+  // Change le bouton principal
+  document.getElementById("addPiece").textContent = "Enregistrer la modification";
+}
+
 
 document.getElementById("addPiece").addEventListener("click", ()=>{
   const shape = shapeSel.value;
   const name = document.getElementById("name").value.trim();
   const color = document.getElementById("color").value;
 
-  // récup dims
   const dims = {};
   dimsHost.querySelectorAll("input").forEach(inp=>{
     dims[inp.id] = Number(inp.value);
   });
 
-  const piece = { id: uid(), shape, name: name || `${shape}`, color, dims };
-  state.catalog.push(piece);
+  if(state.editingPieceId){
+    // MODE EDIT
+    const p = state.catalog.find(x=>x.id===state.editingPieceId);
+    if(!p) return;
+
+    p.shape = shape;
+    p.name = name || shape;
+    p.color = color;
+    p.dims = dims;
+
+    // Met à jour les w/h des instances existantes (si la taille/forme change)
+    state.instances.forEach(inst=>{
+      if(inst.pieceId === p.id){
+        const shp = makeShapePath(p.shape, p.dims);
+        inst.w = shp.w;
+        inst.h = shp.h;
+      }
+    });
+
+    state.editingPieceId = null;
+    document.getElementById("addPiece").textContent = "Ajouter au catalogue";
+  } else {
+    // MODE AJOUT
+    const piece = { id: uid(), shape, name: name || `${shape}`, color, dims };
+    state.catalog.push(piece);
+  }
+
+  // Nettoyage léger
+  document.getElementById("name").value = "";
+
   renderCatalog();
+  renderInstances();
+  updateSelectionUI();
 });
+
 
 /** --- Instances sur la feuille --- **/
 function addInstance(pieceId){
@@ -360,14 +557,45 @@ function renderInstances(){
     path.setAttribute("stroke-width", inst.id===state.selectedId ? "0.9" : "0.4");
 
     g.appendChild(path);
+	// Poignée de rotation (uniquement sur la pièce sélectionnée)
+	if(inst.id === state.selectedId){
+	  const handleY = -8;          // mm au-dessus de la pièce
+	  const handleX = shp.w/2;     // centré
+
+	  const line = document.createElementNS(svg.namespaceURI, "line");
+	  line.setAttribute("x1", shp.w/2);
+	  line.setAttribute("y1", 0);
+	  line.setAttribute("x2", handleX);
+	  line.setAttribute("y2", handleY);
+	  line.setAttribute("stroke", "#111827");
+	  line.setAttribute("stroke-width", "0.4");
+
+	  const handle = document.createElementNS(svg.namespaceURI, "circle");
+	  handle.setAttribute("cx", handleX);
+	  handle.setAttribute("cy", handleY);
+	  handle.setAttribute("r", "2.2");
+	  handle.setAttribute("fill", "#ffffff");
+	  handle.setAttribute("stroke", "#111827");
+	  handle.setAttribute("stroke-width", "0.6");
+	  handle.style.cursor = "grab";
+
+	  // IMPORTANT: la poignée doit lancer la rotation
+	  handle.addEventListener("pointerdown", (e)=> startRotate(e, inst.id));
+
+	  g.appendChild(line);
+	  g.appendChild(handle);
+	}
+
     gPieces.appendChild(g);
 
     // sélection au clic
     g.addEventListener("pointerdown", (e)=>{
       e.preventDefault();
+      e.stopPropagation(); // IMPORTANT : évite de cliquer "à travers" sur le fond
       selectInstance(inst.id);
       startDrag(e, inst.id);
     });
+
   });
 }
 
@@ -375,7 +603,13 @@ function selectInstance(id){
   state.selectedId = id;
   renderInstances();
   updateSelectionUI();
+
+  // Remplir le panneau de gauche avec la pièce correspondante
+  const inst = state.instances.find(i=>i.id===id);
+  if(!inst) return;
+  startEditPiece(inst.pieceId);
 }
+
 
 function updateSelectionUI(){
   const sel = state.instances.find(i=>i.id===state.selectedId);
@@ -393,12 +627,58 @@ function updateSelectionUI(){
 
 /** --- Drag (en mm) --- **/
 let drag = null;
+let rotateDrag = null; // { id, cx, cy, startPointerAngle, startRot }
+
 function svgPointFromEvent(evt){
   const pt = svg.createSVGPoint();
   pt.x = evt.clientX; pt.y = evt.clientY;
   const ctm = svg.getScreenCTM().inverse();
   return pt.matrixTransform(ctm); // en unités viewBox => mm
 }
+
+function deg(a){ return a * 180 / Math.PI; }
+function rad(a){ return a * Math.PI / 180; }
+
+function angleFromCenter(pt, cx, cy){
+  return deg(Math.atan2(pt.y - cy, pt.x - cx));
+}
+
+function normalizeDeg(a){
+  while(a > 180) a -= 360;
+  while(a < -180) a += 360;
+  return a;
+}
+
+function snapAngle(a, step=15){
+  return Math.round(a/step)*step;
+}
+
+function startRotate(e, id){
+  e.preventDefault();
+  e.stopPropagation();
+
+  const inst = state.instances.find(i=>i.id===id);
+  if(!inst) return;
+
+  const p = state.catalog.find(x=>x.id===inst.pieceId);
+  if(!p) return;
+
+  const shp = makeShapePath(p.shape, p.dims);
+  const cx = inst.x + shp.w/2;
+  const cy = inst.y + shp.h/2;
+
+  const pt = svgPointFromEvent(e);
+  rotateDrag = {
+    id,
+    cx, cy,
+    startPointerAngle: angleFromCenter(pt, cx, cy),
+    startRot: inst.rot
+  };
+
+  svg.setPointerCapture(e.pointerId);
+}
+
+
 function startDrag(e, id){
   const sel = state.instances.find(i=>i.id===id);
   if(!sel) return;
@@ -408,19 +688,47 @@ function startDrag(e, id){
 }
 svg?.addEventListener?.("pointermove", ()=>{});
 document.addEventListener("pointermove", (e)=>{
+  // 1) Rotation
+  if(rotateDrag){
+    const inst = state.instances.find(i=>i.id===rotateDrag.id);
+    if(!inst) return;
+
+    const pt = svgPointFromEvent(e);
+    const aNow = angleFromCenter(pt, rotateDrag.cx, rotateDrag.cy);
+    let newRot = rotateDrag.startRot + (aNow - rotateDrag.startPointerAngle);
+    newRot = normalizeDeg(newRot);
+
+    // Option: tenir SHIFT = rotation par pas de 15°
+    if(e.shiftKey) newRot = snapAngle(newRot, 15);
+
+    inst.rot = newRot;
+    renderInstances();
+    updateSelectionUI();
+    return;
+  }
+
+  // 2) Déplacement
   if(!drag) return;
   const sel = state.instances.find(i=>i.id===drag.id);
   if(!sel) return;
+
   const p = svgPointFromEvent(e);
   let nx = p.x - drag.ox;
   let ny = p.y - drag.oy;
   nx = snap(nx, state.grid);
   ny = snap(ny, state.grid);
   sel.x = nx; sel.y = ny;
+  
+  // Aimantation sommet→sommet (2mm de tolérance)
+  applyVertexSnap(sel, 2);
+
+  
   renderInstances();
   updateSelectionUI();
 });
-document.addEventListener("pointerup", ()=>{ drag=null; });
+
+document.addEventListener("pointerup", ()=>{ drag=null; rotateDrag=null; });
+
 
 /** --- Rotation --- **/
 function rotateSelected(delta){
@@ -451,6 +759,15 @@ document.addEventListener("keydown", (e)=>{
     renderInstances(); updateSelectionUI();
   }
 });
+
+function cancelEdit(){
+  state.editingPieceId = null;
+  document.getElementById("addPiece").textContent = "Ajouter au catalogue";
+  document.getElementById("name").value = "";
+  // (optionnel) remettre la forme par défaut
+  // document.getElementById("shape").value = "triangle";
+  renderDimsForm();
+}
 
 /** --- Papier/grille --- **/
 document.getElementById("paper").addEventListener("change", (e)=>{
@@ -524,15 +841,22 @@ updateSelectionUI();
 
 // Pré-remplissage “proche” de ta photo (à ajuster en mm)
 state.catalog = [
-  { id: uid(), shape:"triangle", name:"Triangle bleu", color:"#2563eb", dims:{ base:60, height:40 } },
-  { id: uid(), shape:"triangle", name:"Petit triangle orange", color:"#f97316", dims:{ base:35, height:30 } },
-  { id: uid(), shape:"rhombus", name:"Losange vert", color:"#22c55e", dims:{ width:70, height:25 } },
-  { id: uid(), shape:"rhombus", name:"Losange turquoise", color:"#14b8a6", dims:{ width:60, height:35 } },
-  { id: uid(), shape:"trapezoid", name:"Trapèze jaune", color:"#eab308", dims:{ base1:80, base2:50, height:35 } },
-  { id: uid(), shape:"hexagon", name:"Hexagone rouge", color:"#ef4444", dims:{ side:25 } },
-  { id: uid(), shape:"square", name:"Carré violet", color:"#8b5cf6", dims:{ side:35 } },
-  { id: uid(), shape:"semicircle", name:"Demi-cercle rose", color:"#fb7185", dims:{ radius:30 } },
+  { id: uid(), shape:"triangle",      name:"Triangle isocèle bleu",  color:"#2563eb", dims:{ base:30, height:25.98 } },
+
+  // triangle rectangle => nécessite le nouveau shape "righttriangle" (voir plus bas)
+  { id: uid(), shape:"righttriangle", name:"Triangle rectangle orange", color:"#f97316", dims:{ a:30, b:30 } },
+
+  { id: uid(), shape:"rhombus",       name:"Losange vert",          color:"#22c55e", dims:{ width:56.53, height:20.19 } },
+  { id: uid(), shape:"rhombus",       name:"Losange turquoise",     color:"#14b8a6", dims:{ width:51.82, height:30.23 } },
+
+  { id: uid(), shape:"trapezoid",     name:"Trapèze jaune",         color:"#eab308", dims:{ base1:60, base2:30, height:25.98 } },
+
+  { id: uid(), shape:"hexagon",       name:"Hexagone rouge",        color:"#ef4444", dims:{ side:30 } },
+  { id: uid(), shape:"square",        name:"Carré violet",          color:"#8b5cf6", dims:{ side:30 } },
+
+  { id: uid(), shape:"quartercircle", name:"Quart de cercle",       color:"#f59e0b", dims:{ radius:30 } },
 ];
+
 renderCatalog();
 
 </script>
